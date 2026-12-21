@@ -24,16 +24,18 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ImageContent, TextContent, ToolAnnotations
 from PIL import Image
 
-from .config import (DEFAULT_CFG, DEFAULT_SAMPLER, DEFAULT_SCHEDULER, DEFAULT_SHOT, DEFAULT_STEPS,
+from .config import (DEFAULT_SHOT,
                      ALLOWED_WH, MAX_PIXELS, SHOTS, Settings)
 from .forge import ForgeClient, ForgeError, ForgeOOM
 from .presets import apply_style, expand_negative, positive_is_blocked
+from .recipes import default_recipe, is_dit, is_ungated
 
 INSTRUCTIONS = """\
-Local SDXL image generation on a GPU box that may ALSO be running an LLM — so image gen shares the GPU
-and is kept on a VRAM-safe envelope (fixed ~1 MP aspect buckets, no hires-fix). Two tools: generate_image
-(txt2img) and edit_image (img2img). Defaults are the known-good DreamShaper XL Turbo recipe, so a bare
-"generate X" just works; everything is overridable.
+Local image generation (Forge / Forge Neo / A1111) on a GPU box that may ALSO be running an LLM — so image
+gen shares the GPU and is kept on a VRAM-safe envelope (fixed ~1 MP aspect buckets, no hires-fix). Tools:
+generate_image (txt2img), edit_image (img2img), list_models. A bare "generate X" just works on the default
+model; list_models shows the other models, each with its prompt_style (write the prompt that way) and the
+recipe (steps/cfg/sampler) used when you don't pass them. Everything is overridable.
 
 Each ok result has a small inline PREVIEW image, for you to judge the result (whether the user also sees it
 depends on the client), and a text block with the exact params used. With include_full=True (default) it also
@@ -181,9 +183,29 @@ def build_server(settings: Settings) -> MCPServer:
     mcp = MCPServer(name="forge", instructions=INSTRUCTIONS)
     forge = ForgeClient(settings)
 
+    def _recipe(model: str, steps: int | None, cfg: float | None, sampler: str | None, scheduler: str | None,
+                modules: list[str] | None) -> dict[str, Any]:
+        """Caller values win; anything left out falls back to the model's recipe (recipes.py). All echoed back."""
+        r = default_recipe(model)
+        return {"steps": r.steps if steps is None else steps, "cfg": r.cfg if cfg is None else cfg,
+                "sampler": sampler or r.sampler, "scheduler": scheduler or r.scheduler,
+                "modules": list(r.modules) if modules is None else list(modules), "prompt_style": r.prompt_style}
+
+    def _gate(model: str, cfg: float) -> list[Any] | None:
+        """Refuse "ungated" requests (the NSFW negative floor can't apply) unless the OPERATOR enabled them."""
+        if not is_ungated(model, cfg) or settings.allows_ungated(model):
+            return None
+        why = ("is a modern DiT (runs at CFG ~1, where the negative prompt is ignored)" if is_dit(model)
+               else f"at cfg={cfg} ignores the negative prompt (CFG ≤1)")
+        return _refused(f"model {model!r} {why}, so the server's NSFW negative floor can't be enforced; this "
+                        "deployment hasn't enabled such models", kind="policy",
+                        advice=("pick a model from list_models `available`" if is_dit(model)
+                                else "use cfg > 1, or omit cfg to get the model's recipe default"))
+
     async def _run(endpoint: str, payload: dict[str, Any], model: str, resolved: dict[str, Any],
                    include_full: bool, subject: str) -> list[Any]:
-        resp = await forge.generate(endpoint, payload, model)
+        mod_paths = await forge.resolve_modules(resolved["modules"])
+        resp = await forge.generate(endpoint, payload, model, mod_paths)
         images = resp.get("images") or []
         if not images:
             raise ForgeError("Forge returned no image.")
@@ -236,10 +258,11 @@ def build_server(settings: Settings) -> MCPServer:
         shot: str = DEFAULT_SHOT,
         model: str | None = None,
         seed: int = -1,
-        steps: int = DEFAULT_STEPS,
-        cfg: float = DEFAULT_CFG,
-        sampler: str = DEFAULT_SAMPLER,
-        scheduler: str = DEFAULT_SCHEDULER,
+        steps: int | None = None,
+        cfg: float | None = None,
+        sampler: str | None = None,
+        scheduler: str | None = None,
+        modules: list[str] | None = None,
         negative: str | None = None,
         negative_profile: str = "sfw-strict",
         style: str | None = None,
@@ -255,9 +278,12 @@ def build_server(settings: Settings) -> MCPServer:
             prompt: the positive prompt, sent VERBATIM (attention weights like `(grey eyes:1.3)` work).
             shot: aspect/framing shortcut — `portrait` (832x1216, default, face-focus), `full-figure`,
                 `establishing` (1216x832 scene), `square` (1024). Raw width/height override this.
-            model: checkpoint (default DreamShaperXL_Turbo_SFW). Switched only if different from loaded.
+            model: checkpoint (default DreamShaperXL_Turbo_SFW; list_models shows what's available). Switched
+                only if different from loaded. Match the prompt to its `prompt_style` (list_models).
             seed: -1 = random (the resolved seed is returned so you can lock it); set it to reproduce.
-            steps: default 8 (Turbo). cfg: default 2 (Turbo). sampler/scheduler: DPM++ SDE / Karras (Turbo).
+            steps / cfg / sampler / scheduler: omit to use the model's recipe (list_models shows it) — e.g.
+                Turbo 8 steps / CFG 2, Illustrious ~26 / 6. Set them only to override.
+            modules: modern-DiT text encoder + VAE (Forge Neo); omit for the model's usual pairing.
             negative: extra negative text (combined with the profile; the NSFW block is always appended).
             negative_profile: named profile(s), e.g. "sfw-strict" (default), "mature", "candid+sfw-strict".
             style: optional positive preset, e.g. "photoreal".
@@ -277,13 +303,16 @@ def build_server(settings: Settings) -> MCPServer:
         positive = apply_style(prompt, style)
         neg = expand_negative(negative_profile, negative)
         model = model or settings.default_model
+        rc = _recipe(model, steps, cfg, sampler, scheduler, modules)
+        if refusal := _gate(model, rc["cfg"]):
+            return refusal
         payload = {
-            "prompt": positive, "negative_prompt": neg, "seed": seed, "steps": steps, "cfg_scale": cfg,
-            "sampler_name": sampler, "scheduler": scheduler, "width": w, "height": h,
+            "prompt": positive, "negative_prompt": neg, "seed": seed, "steps": rc["steps"], "cfg_scale": rc["cfg"],
+            "sampler_name": rc["sampler"], "scheduler": rc["scheduler"], "width": w, "height": h,
             "override_settings_restore_afterwards": True,
         }
-        resolved = {"prompt": positive, "negative_prompt": neg, "seed": seed, "steps": steps, "cfg": cfg,
-                    "sampler": sampler, "scheduler": scheduler, "width": w, "height": h, "shot": shot}
+        resolved = {"prompt": positive, "negative_prompt": neg, "seed": seed, **rc,
+                    "width": w, "height": h, "shot": shot}
         try:
             return await _run("/sdapi/v1/txt2img", payload, model, resolved, include_full, subject=prompt)
         except ForgeOOM as e:
@@ -300,10 +329,11 @@ def build_server(settings: Settings) -> MCPServer:
         shot: str = DEFAULT_SHOT,
         model: str | None = None,
         seed: int = -1,
-        steps: int = DEFAULT_STEPS,
-        cfg: float = DEFAULT_CFG,
-        sampler: str = DEFAULT_SAMPLER,
-        scheduler: str = DEFAULT_SCHEDULER,
+        steps: int | None = None,
+        cfg: float | None = None,
+        sampler: str | None = None,
+        scheduler: str | None = None,
+        modules: list[str] | None = None,
         negative: str | None = None,
         negative_profile: str = "sfw-strict",
         style: str | None = None,
@@ -346,15 +376,17 @@ def build_server(settings: Settings) -> MCPServer:
         positive = apply_style(prompt, style)
         neg = expand_negative(negative_profile, negative)
         model = model or settings.default_model
+        rc = _recipe(model, steps, cfg, sampler, scheduler, modules)
+        if refusal := _gate(model, rc["cfg"]):
+            return refusal
         payload = {
             "prompt": positive, "negative_prompt": neg, "init_images": [init_image],
-            "denoising_strength": denoising_strength, "seed": seed, "steps": steps, "cfg_scale": cfg,
-            "sampler_name": sampler, "scheduler": scheduler, "width": w, "height": h,
+            "denoising_strength": denoising_strength, "seed": seed, "steps": rc["steps"], "cfg_scale": rc["cfg"],
+            "sampler_name": rc["sampler"], "scheduler": rc["scheduler"], "width": w, "height": h,
             "override_settings_restore_afterwards": True,
         }
-        resolved = {"prompt": positive, "negative_prompt": neg, "seed": seed, "steps": steps, "cfg": cfg,
-                    "sampler": sampler, "scheduler": scheduler, "width": w, "height": h, "shot": shot,
-                    "denoising_strength": denoising_strength}
+        resolved = {"prompt": positive, "negative_prompt": neg, "seed": seed, **rc,
+                    "width": w, "height": h, "shot": shot, "denoising_strength": denoising_strength}
         try:
             return await _run("/sdapi/v1/img2img", payload, model, resolved, include_full, subject=prompt)
         except ForgeOOM as e:
@@ -364,23 +396,41 @@ def build_server(settings: Settings) -> MCPServer:
 
     @mcp.tool(title="List models", annotations=_read_hints("List models"), structured_output=False)
     async def list_models(refresh: bool = False) -> list[Any]:
-        """List the checkpoints and LoRAs available on the Forge box, and which checkpoint is loaded.
+        """List the image models you can use, how to prompt each, and the LoRAs on the box.
+
+        Each model in `models` carries its `prompt_style` — write the prompt that way: "natural" = descriptive
+        sentences, "booru" = comma-separated danbooru tags, "phrase" = short phrases + (weight:1.3) — and the
+        recipe (steps/cfg/sampler/scheduler) used when you don't pass them. `unavailable` lists models this
+        deployment has turned off. LoRAs go in the prompt as `<lora:NAME:weight>` with a name from `loras`.
 
         Args:
             refresh: rescan Forge's model + LoRA folders first — use after dropping new files on the box.
                 Without it, Forge only sees files that were there at its last start/refresh.
-        LoRAs are used in the prompt as `<lora:NAME:weight>` with a name from `loras`.
         """
         try:
             if refresh:
                 await forge.refresh()
-            models = await forge.list_models()
+            names = await forge.list_models()
             loras = await forge.list_loras()
             current = await forge.current_model()
         except ForgeError as e:
             return _error("forge", str(e))
-        return _text({"status": "ok", "refreshed": refresh, "loaded": current,
-                      "available": models, "loras": loras})
+        available, models, unavailable = [], {}, []
+        for name in names:
+            r = default_recipe(name)
+            if _gate(name, r.cfg) is not None:
+                unavailable.append(name)
+                continue
+            available.append(name)
+            models[name] = {"prompt_style": r.prompt_style, "steps": r.steps, "cfg": r.cfg,
+                            "sampler": r.sampler, "scheduler": r.scheduler, "note": r.note}
+        out = {"status": "ok", "refreshed": refresh, "loaded": current, "default": settings.default_model,
+               "available": available, "models": models, "loras": loras}
+        if unavailable:
+            out["unavailable"] = unavailable
+            out["unavailable_reason"] = ("modern DiTs / CFG-1 models ignore the negative prompt, so the NSFW floor "
+                                         "can't be enforced on them; this deployment hasn't enabled them")
+        return _text(out)
 
     return mcp
 

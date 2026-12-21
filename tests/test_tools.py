@@ -30,6 +30,10 @@ class FakeForge:
     def __init__(self, down: bool = False) -> None:
         self.down = down
         self.calls: list[tuple[str, str, dict | None]] = []
+        # Forge Neo shape: options report the loaded checkpoint as a FILENAME, modules as full paths.
+        self.options = {"sd_model_checkpoint": "DreamShaperXL_Turbo_SFW.safetensors", "forge_additional_modules": []}
+        self.models = ["DreamShaperXL_Turbo_SFW", "perfectdeliberate_v10", "z_image_turbo-Q8_0"]
+        self.modules = ["qwen3_4b_fp8_scaled.safetensors", "z_image_ae.safetensors"]
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content) if req.content else None
@@ -38,9 +42,16 @@ class FakeForge:
             raise httpx.ConnectError("connection refused", request=req)
         path = req.url.path
         if path == "/sdapi/v1/options":
-            return httpx.Response(200, json={"sd_model_checkpoint": "DreamShaperXL_Turbo_SFW [abc123]"})
+            if req.method == "POST":
+                self.options.update(body or {})
+                return httpx.Response(200)
+            return httpx.Response(200, json=self.options)
         if path == "/sdapi/v1/sd-models":
-            return httpx.Response(200, json=[{"model_name": "DreamShaperXL_Turbo_SFW"}])
+            return httpx.Response(200, json=[{"model_name": m, "title": f"{m}.safetensors [abc123]"}
+                                             for m in self.models])
+        if path == "/sdapi/v1/sd-modules":
+            return httpx.Response(200, json=[{"model_name": m, "filename": f"/opt/neo/models/{m}"}
+                                             for m in self.modules])
         if path == "/sdapi/v1/loras":
             return httpx.Response(200, json=[{"name": "detail_tweaker"}])
         if path in ("/sdapi/v1/txt2img", "/sdapi/v1/img2img"):
@@ -60,6 +71,10 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(forge_mod.httpx, "AsyncClient",
                         lambda **kw: real(transport=httpx.MockTransport(fake), **kw))
     return fake, Settings()
+
+
+def _switches(fake: FakeForge) -> list[dict]:
+    return [b for m, p, b in fake.calls if m == "POST" and p == "/sdapi/v1/options"]
 
 
 def _call(settings: Settings, name: str, args: dict) -> dict:
@@ -152,3 +167,90 @@ def test_forge_down_is_error_not_refused(env):
     for name, args in [("generate_image", {"prompt": "a cat"}), ("list_models", {})]:
         d = _call(s, name, args)
         assert d["status"] == "error" and d["kind"] == "forge", name
+
+
+# --- Forge Neo: name matching, recipes, the ungated-model policy, DiT modules -------------------------------
+
+
+def test_norm_name_matches_classic_neo_and_listing_forms():
+    from forge_mcp.forge import norm_name
+    forms = ["DreamShaperXL_Turbo", "DreamShaperXL_Turbo.safetensors", "DreamShaperXL_Turbo.safetensors [3a22504d8a]",
+             "DreamShaperXL_Turbo [3a22504d8a]", "/models/Stable-diffusion/DreamShaperXL_Turbo.safetensors"]
+    assert {norm_name(f) for f in forms} == {"dreamshaperxl_turbo"}
+    assert norm_name("RealVisXL_V5.0_fp16") == "realvisxl_v5.0_fp16"  # a dot in the name isn't an extension
+
+
+def test_neo_filename_form_does_not_trigger_a_switch(env):
+    # Neo reports "name.safetensors"; the old match never equalled the bare name and re-switched every call.
+    fake, s = env
+    assert _call(s, "generate_image", {"prompt": "a cat"})["status"] == "ok"
+    assert _switches(fake) == []
+
+
+def test_recipe_fills_omitted_params_and_caller_wins(env):
+    fake, s = env
+    d = _call(s, "generate_image", {"prompt": "1girl, silver hair", "model": "perfectdeliberate_v10"})
+    sent = fake.posted("/sdapi/v1/txt2img")
+    assert (sent["steps"], sent["cfg_scale"], sent["sampler_name"]) == (26, 6.0, "Euler a")  # Illustrious recipe
+    assert d["params"]["prompt_style"] == "booru" and d["params"]["steps"] == 26
+    assert _switches(fake) == [{"sd_model_checkpoint": "perfectdeliberate_v10"}]           # no stray modules key
+    fake.calls.clear()
+    _call(s, "generate_image", {"prompt": "x", "model": "perfectdeliberate_v10", "steps": 30, "cfg": 5})
+    sent = fake.posted("/sdapi/v1/txt2img")
+    assert (sent["steps"], sent["cfg_scale"]) == (30, 5)
+
+
+def test_dit_refused_by_default_without_touching_forge(env):
+    fake, s = env
+    d = _call(s, "generate_image", {"prompt": "a portrait", "model": "z_image_turbo-Q8_0"})
+    assert d["status"] == "refused" and d["kind"] == "policy" and "negative" in d["reason"]
+    assert fake.calls == []
+
+
+def test_cfg_one_on_sdxl_is_refused_too(env):
+    # CFG ≤1 ignores the negative prompt on ANY model — otherwise cfg=1 is a way around the floor.
+    fake, s = env
+    d = _call(s, "generate_image", {"prompt": "a portrait", "cfg": 1})
+    assert d["status"] == "refused" and d["kind"] == "policy"
+    assert fake.calls == []
+
+
+def test_operator_allowlist_enables_dit_with_modules(env, monkeypatch):
+    fake, _ = env
+    monkeypatch.setenv("FORGE_ALLOW_DIT", "z_image_turbo-Q8_0")
+    s = Settings()
+    d = _call(s, "generate_image", {"prompt": "a portrait of an old fisherman", "model": "z_image_turbo-Q8_0"})
+    assert d["status"] == "ok"
+    sent = fake.posted("/sdapi/v1/txt2img")
+    assert (sent["steps"], sent["cfg_scale"], sent["sampler_name"], sent["scheduler"]) == (8, 1.0, "Euler", "simple")
+    # checkpoint + its encoder/VAE switched together, modules as the full paths Forge stores
+    assert _switches(fake) == [{"sd_model_checkpoint": "z_image_turbo-Q8_0",
+                                "forge_additional_modules": ["/opt/neo/models/qwen3_4b_fp8_scaled.safetensors",
+                                                             "/opt/neo/models/z_image_ae.safetensors"]}]
+    # the same DiT again: already loaded with the same modules -> no reload
+    fake.calls.clear()
+    _call(s, "generate_image", {"prompt": "again", "model": "z_image_turbo-Q8_0"})
+    assert _switches(fake) == []
+    # back to SDXL: stale DiT modules are cleared in the same switch
+    _call(s, "generate_image", {"prompt": "a cat"})
+    assert _switches(fake) == [{"sd_model_checkpoint": "DreamShaperXL_Turbo_SFW", "forge_additional_modules": []}]
+
+
+def test_missing_module_is_an_error_not_a_broken_load(env, monkeypatch):
+    fake, _ = env
+    monkeypatch.setenv("FORGE_ALLOW_DIT", "*")
+    fake.modules = ["z_image_ae.safetensors"]  # encoder not on the box
+    d = _call(Settings(), "generate_image", {"prompt": "a portrait", "model": "z_image_turbo-Q8_0"})
+    assert d["status"] == "error" and "qwen3_4b_fp8_scaled" in d["detail"]
+    assert _switches(fake) == []
+
+
+def test_list_models_hides_ungated_unless_enabled(env, monkeypatch):
+    fake, s = env
+    d = _call(s, "list_models", {})
+    assert "z_image_turbo-Q8_0" not in d["available"] and d["unavailable"] == ["z_image_turbo-Q8_0"]
+    assert d["models"]["perfectdeliberate_v10"]["prompt_style"] == "booru"
+    assert d["models"]["DreamShaperXL_Turbo_SFW"]["steps"] == 8
+    monkeypatch.setenv("FORGE_ALLOW_DIT", "*")
+    d = _call(Settings(), "list_models", {})
+    assert d["models"]["z_image_turbo-Q8_0"]["prompt_style"] == "natural" and "unavailable" not in d

@@ -16,12 +16,8 @@ SHOTS: dict[str, tuple[int, int]] = {
 ALLOWED_WH: set[tuple[int, int]] = {(832, 1216), (1216, 832), (1024, 1024)}
 MAX_PIXELS = 1216 * 1216  # hard ceiling; reject anything larger
 
-# Turbo defaults — Turbo checkpoints need these (they break on the usual 30-step/CFG-7 defaults).
+# Default checkpoint. Steps/CFG/sampler/scheduler come from its recipe (recipes.py), not from globals here.
 DEFAULT_MODEL = "DreamShaperXL_Turbo_SFW"
-DEFAULT_STEPS = 8
-DEFAULT_CFG = 2.0
-DEFAULT_SAMPLER = "DPM++ SDE"
-DEFAULT_SCHEDULER = "Karras"
 DEFAULT_SHOT = "portrait"
 
 # Known checkpoints (discovery also queries Forge live; this is the friendly allow-list / hints).
@@ -48,5 +44,15 @@ class Settings:
     # Cap on POST /upload (init images for edit_image). A 1 MP keeper PNG is ~1-3 MB; this leaves headroom.
     upload_max_bytes: int = field(default_factory=lambda: int(os.environ.get("FORGE_UPLOAD_MAX_BYTES", str(20 * 2**20))))
     default_model: str = field(default_factory=lambda: os.environ.get("FORGE_DEFAULT_MODEL", DEFAULT_MODEL))
+    # OPERATOR opt-in for "ungated" models — where the NSFW negative floor can't be enforced (modern DiTs, or any
+    # request at CFG ≤1, which ignores the negative prompt). Empty (default) = refused. "*" = all, or a comma list
+    # of checkpoint names. Deployment env only — deliberately NOT a tool argument, so no caller can widen it.
+    allow_dit: str = field(default_factory=lambda: os.environ.get("FORGE_ALLOW_DIT", "").strip())
+
+    def allows_ungated(self, model: str) -> bool:
+        if self.allow_dit == "*":
+            return True
+        allowed = {m.strip().lower() for m in self.allow_dit.split(",") if m.strip()}
+        return model.strip().lower() in allowed
     # Bearer token required on streamable-http when set (sent as an Authorization header).
     http_token: str | None = field(default_factory=lambda: os.environ.get("FORGE_MCP_TOKEN") or None)

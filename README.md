@@ -59,11 +59,32 @@ FORGE_URL=http://127.0.0.1:7860 FORGE_MCP_TOKEN=$(openssl rand -hex 32) \
 | `FORGE_PREVIEW_MAX_PX` | `768` | Longest edge of the inline JPEG preview |
 | `FORGE_PUBLIC_URL` | *(unset)* | Base URL clients use to reach **this** server (e.g. `http://host:8000`); required so `include_full=True` returns a downloadable `full_res_url`. Must be reachable from the saving machine. |
 | `FORGE_IMG_TTL` | `600` | Seconds a served full-res link (or uploaded init-image ref) stays valid (TTL GC, not delete-on-first-GET) |
+| `FORGE_ALLOW_DIT` | *(unset)* | Enable "ungated" models — modern DiTs (Z-Image, Flux, Qwen-Image, Anima) and any request at CFG ≤1 — where the NSFW negative floor **can't be enforced**. `*` = all, or a comma list of checkpoint names. Unset = refused. See the safety note below. |
 | `FORGE_UPLOAD_MAX_BYTES` | `20971520` | Size cap for `POST /upload` (init images for `edit_image`) |
 
 > **TLS note:** behind a TLS-inspecting proxy, `uv` may report `UnknownIssuer`; pass `--system-certs`
 > (or set `UV_NATIVE_TLS=1`) so it trusts the OS certificate store. The server itself uses `truststore` at
 > runtime for the same reason.
+
+## Safety: what the NSFW floor can and can't do
+
+Two server-side guards apply to every request, whatever the caller:
+1. **A prompt word filter.** Explicit terms in the positive prompt are refused outright.
+2. **A negative-prompt floor.** NSFW terms are appended to every negative prompt.
+
+⚠ **The negative floor only works when CFG > 1.** At CFG ≤1 the negative prompt is ignored, and modern DiT
+models (Z-Image, Flux, Qwen-Image, Anima, as served by **Forge Neo**) run at CFG ~1. Several of them are also
+capable of NSFW output, incidental to their anatomy training. On those models only the word filter remains,
+and a word filter can be phrased around.
+
+So these "ungated" models are **refused by default**: `list_models` doesn't offer them and `generate_image`
+returns `status=refused`. A deployer can enable them with `FORGE_ALLOW_DIT`, which is a deployment setting,
+deliberately not a tool argument, so no caller can switch it on. **If you enable them on a deployment that an
+autonomous model or other people can reach, the responsibility is yours:** put a stronger gate in front of it
+(e.g. a post-generation image classifier) or keep that deployment on the SDXL models.
+
+Forge Neo DiTs also need their text encoder + VAE (`forge_additional_modules`). The server picks the usual
+pairing per model (`recipes.py`) and matches it against what the box has; pass `modules` to override.
 
 ## Docker
 

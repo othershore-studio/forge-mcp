@@ -78,6 +78,13 @@ explicit positive prompts outright — regardless of profile, prompt, or calling
 cannot assume a smart/aligned caller (a weak or jailbroken client hits the same wall). Do not add a tool flag
 that relaxes this.
 
+⚠ **The negative floor is inert at CFG ≤1** — and modern DiTs (Z-Image, Flux, Qwen-Image, Anima on Forge Neo)
+run at CFG ~1 and are NSFW-capable. So "ungated" requests (`recipes.is_ungated`: a DiT, or any model at CFG ≤1 —
+else `cfg=1` on SDXL is a way around the floor) are **refused** unless the OPERATOR lists them in
+`FORGE_ALLOW_DIT` (env, `*` or names). That is a deployment decision, not a tool flag — the "no flag relaxes the
+floor" rule holds: no caller can widen it, and the positive word filter still applies when it's enabled. A deployer
+who enables DiTs where an autonomous model can reach them owns the stronger gate (classifier); README says so.
+
 ⚠ The positive check matches on **word boundaries**, not raw substrings — else "cum" blocks "do**cum**entary"
 and "sex" blocks "uni**sex**" (a real false-positive that blocked an innocent prompt). Don't regress it to
 `term in prompt`. Pinned by `tests/test_presets.py`.
@@ -86,7 +93,11 @@ and "sex" blocks "uni**sex**" (a real false-positive that blocked an innocent pr
 
 - `config.py` — env settings, the aspect buckets / Turbo defaults / known models.
 - `presets.py` — negative profiles, style presets, shot vocab, **the NSFW floor** (safety-critical).
-- `forge.py` — async A1111 client + the shared-GPU tenancy (lock, check-then-switch, OOM).
+- `recipes.py` — per-model fallback recipes (steps/cfg/sampler/scheduler, prompt style, DiT modules) +
+  `is_ungated`. Used only for what the caller leaves out; the resolved values are echoed in `params`.
+- `forge.py` — async A1111/Forge Neo client + the shared-GPU tenancy (lock, check-then-switch on checkpoint
+  **and** DiT modules, set together in one options call; OOM). `norm_name` makes "name", "name [hash]" (classic)
+  and "name.safetensors" (Neo) compare equal — without it the switch check never matched on Neo.
 - `server.py` — the `MCPServer`, `generate_image` / `edit_image` / `list_models`, preview, `BearerAuth`.
 - `__init__.py` — CLI (`serve --transport stdio|http`), `truststore` injection (for TLS-inspecting networks).
 
