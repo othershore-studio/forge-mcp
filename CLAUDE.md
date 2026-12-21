@@ -44,6 +44,12 @@ Every tool result's text block carries a `status` — branch on it, never on the
   say how to adjust. The caller *rephrases* — it is NOT an error and NOT a retry-unchanged.
 - **error** — a genuine FAULT (`kind` = "gpu_oom"/"forge" + `detail`); infra, not policy, so a prompt change
   won't help. (`_refused` / `_error` build these; `_run` tags success "ok".)
+**Result text describes, it never commands, and it assumes no particular host.** Don't tell the model to "download X" or
+"include Y in your reply": a careful model reads imperative tool output as injection-shaped (Muse Glimmer 1.5
+flagged an MCP's instructions as a possible prompt injection), and the server can't know whether the client
+shows the preview to the user (a terminal doesn't). `full_res_url` is labelled as a short-lived link for saving
+the file, not for embedding in a reply, because an embedded link breaks once the TTL lapses. Pinned by
+`test_ok_result_text_is_host_neutral`. See §8–9 of the user-level MCP standard.
 ★ A policy refusal must **never be raised as an exception** — doing so made a false block, a correct block, and
 a real crash indistinguishable to the caller (the opaque "Error executing tool"). Keep the three signals distinct.
 

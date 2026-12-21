@@ -1,8 +1,8 @@
 """MCP server: image generation over Forge, frictionless + deterministic + a good shared-GPU citizen.
 
 Design contract:
-  * Returns a viewable PREVIEW inline + the FULL-RES PNG (base64) so the CALLING repo saves it where it wants
-    (designs/<char>/, scenes/<slug>/). The server owns no files, no character DB, no anchors — the repo does.
+  * Returns a viewable PREVIEW inline + a short-lived LINK to the full-res PNG (never base64 — it floods
+    context), so the CALLING client saves it where it wants. The server owns no character DB, no anchors.
   * Reproducibility by default: the resolved seed + every param used come back in the result (which IS the
     sidecar the client writes next to the PNG). seed=-1 -> the real seed is echoed so a keeper gets locked.
   * NEVER silently rewrites the prompt. The exact positive/negative actually sent are returned.
@@ -35,19 +35,20 @@ and is kept on a VRAM-safe envelope (fixed ~1 MP aspect buckets, no hires-fix). 
 (txt2img) and edit_image (img2img). Defaults are the known-good DreamShaper XL Turbo recipe, so a bare
 "generate X" just works; everything is overridable.
 
-Each result returns a small inline PREVIEW (to judge in-context) plus, in the text block, the exact params
-used. With include_full=True you also get `full_res_url` — a short-lived link to the full-res PNG: download it
-out-of-band (the result shows a ready `download` command), e.g. `curl -o designs/<name>/<file> <full_res_url>`,
-and write the returned `params` beside it as a sidecar .json. The full-res is a LINK, not base64, so it never
-floods context. include_full=False returns preview + params only. The resolved `seed` is always echoed: lock
-it to reproduce a character ("same seed, change only age/colour = same soul, different vessel").
+Each ok result has a small inline PREVIEW image, for you to judge the result (whether the user also sees it
+depends on the client), and a text block with the exact params used. With include_full=True (default) it also
+has `full_res_url`: a short-lived link to the full-res PNG, meant for SAVING the file. It expires after a few
+minutes, so it is not suitable for embedding in a reply. A client with a shell can save it with the result's
+`download` command; `params` is the recipe to keep beside the file. The full-res is a link, not base64, so it
+never floods context. include_full=False returns preview + params only. The resolved `seed` is always returned:
+reuse it to reproduce an image ("same seed, change only age/colour = same soul, different vessel").
 
 edit_image (img2img) is a HOLISTIC transform — it re-derives the whole frame, so use it for variants that
 should re-settle (wardrobe, pose, lighting, hair) at denoise ~0.3-0.45 (keep subject) to ~0.5-0.65 (restyle).
 It is NOT a single-feature scalpel (fixing just the eyes also moves skin/age) — do surgical fixes in a PSD.
-Pass the init image BY REFERENCE, never as base64 in context: upload the keeper out-of-band from the shell
+The init image goes BY REFERENCE, not as base64 in context: a client with a shell uploads the file out-of-band
 (`curl -H "Authorization: Bearer $FORGE_MCP_TOKEN" --data-binary @keeper.png <server>/upload` -> {"ref": ...})
-and call edit_image(init_image_ref=<ref>). A recent result's `full_res_url` also works as a ref, so you can
+and passes edit_image(init_image_ref=<ref>). A recent result's `full_res_url` also works as a ref, so you can
 iterate on a render with no round-trip. Refs expire with the full-res TTL; re-upload if one lapses.
 
 Prompts are sent VERBATIM (attention weights like `(grey eyes:1.3)` pass through). The server never rewrites
@@ -208,16 +209,21 @@ def build_server(settings: Settings) -> MCPServer:
                 url = f"{settings.public_url}/img/{name}"
                 out["full_res_url"] = url
                 out["full_res_ttl_seconds"] = settings.img_ttl
-                out["download"] = f"curl -o designs/<name>/{fname} {url}"
-                out["note"] = ("download full_res_url to your repo (designs/<name>/) and write `params` beside "
-                               f"it as a sidecar .json. Link expires in ~{settings.img_ttl // 60} min; re-run "
-                               "the same seed to regenerate if it lapses.")
+                out["download"] = f"curl -o {fname} {url}"
+                # Describe, don't command, and assume nothing about the host: an imperative "download this /
+                # put that in your reply" reads as injection-shaped to a careful model, and a link it embeds
+                # in chat breaks when the TTL lapses.
+                out["note"] = (f"full_res_url is a short-lived (~{settings.img_ttl // 60} min) link for saving the "
+                               "full-res PNG; it expires, so it is not suitable for embedding in a reply. "
+                               "`download` saves it from a shell; `params` reproduces it (same seed) if the link "
+                               "lapses.")
             else:
                 out["full_res_file"] = name  # saved on the server; no public URL configured
                 out["note"] = ("full-res saved on the server but FORGE_PUBLIC_URL is not set, so no download "
                                "link can be given. Set it (e.g. http://<host>:<port>) to enable keeper-save.")
         else:
-            out["note"] = "preview only (include_full=False). Re-run the same seed with include_full=True for the full-res link."
+            out["note"] = ("preview only (include_full=False). The same seed with include_full=True returns the "
+                           "full-res link.")
         preview = _preview_jpeg(png_b64, settings.preview_max_px, settings.preview_quality)
         return [
             ImageContent(type="image", data=preview, mimeType="image/jpeg"),
@@ -242,8 +248,8 @@ def build_server(settings: Settings) -> MCPServer:
         include_full: bool = True,
     ) -> list[Any]:
         """Generate an image (txt2img) on the local SDXL box. Returns an inline preview + (in the text block)
-        the exact params and, with include_full=True, a short-lived `full_res_url` to download the full-res PNG
-        into your repo (a link, not base64 — base64 floods context).
+        the exact params and, with include_full=True, a short-lived `full_res_url` for saving the full-res PNG
+        (a link, not base64 — base64 floods context; it expires, so not for embedding in a reply).
 
         Args:
             prompt: the positive prompt, sent VERBATIM (attention weights like `(grey eyes:1.3)` work).

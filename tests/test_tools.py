@@ -95,6 +95,18 @@ def test_generate_image_ok_echoes_seed_and_sends_prompt_verbatim(env):
     assert not any(p == "/sdapi/v1/options" and m == "POST" for m, p, _ in fake.calls)  # already loaded: no switch
 
 
+def test_ok_result_text_is_host_neutral(env):
+    # The result describes; it doesn't command the model, assume a repo layout, or invite embedding a link that
+    # expires (a careful model reads imperative tool output as injection-shaped; a small one pastes the link).
+    fake, s = env
+    d = _call(s, "generate_image", {"prompt": "a lighthouse at dusk"})
+    blob = json.dumps(d)
+    assert "designs/" not in blob and "your repo" not in blob
+    assert d["download"] == f"curl -o {d['suggested_filename']} {d['full_res_url']}"
+    assert "not suitable for embedding" in d["note"]
+    assert not any(w in d["note"].lower() for w in ("in your reply,", "include this", "show the user", "unchanged"))
+
+
 def test_generate_image_nsfw_refused_without_touching_forge(env):
     fake, s = env
     d = _call(s, "generate_image", {"prompt": "score_9, rating_explicit"})
