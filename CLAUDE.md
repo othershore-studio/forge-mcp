@@ -85,6 +85,15 @@ else `cfg=1` on SDXL is a way around the floor) are **refused** unless the OPERA
 floor" rule holds: no caller can widen it, and the positive word filter still applies when it's enabled. A deployer
 who enables DiTs where an autonomous model can reach them owns the stronger gate (classifier); README says so.
 
+**Trust boundary: the model folder belongs to the operator — callers can never add models.** Gating is by model
+*name*, and that is sound only because a caller can merely *pick* from what Forge lists. Putting a misbehaving model
+under a trusted name means writing to the model/LoRA folders on the GPU box, and anyone with that access is already
+past every guard here (env, code, Forge's own :7860). Don't harden name-matching against renames (it's unbeatable
+from inside and pointless from outside). Instead, **never add a tool or endpoint that lets a caller put a model,
+LoRA or module where Forge loads from** (no "download model from URL", no LoRA fetcher). If one is ever needed,
+it's an operator opt-in env setting like `FORGE_ALLOW_DIT`, never a tool argument. `/upload` is fine: it stores
+re-encoded init PNGs in `out_dir`, which Forge never loads models from.
+
 ⚠ The positive check matches on **word boundaries**, not raw substrings — else "cum" blocks "do**cum**entary"
 and "sex" blocks "uni**sex**" (a real false-positive that blocked an innocent prompt). Don't regress it to
 `term in prompt`. Pinned by `tests/test_presets.py`.
