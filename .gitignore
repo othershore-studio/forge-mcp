@@ -6,3 +6,6 @@ data/
 out/
 *.png
 *.jpg
+
+# Local MCP client wiring (holds the server URL + bearer token) — never commit
+.mcp.json
